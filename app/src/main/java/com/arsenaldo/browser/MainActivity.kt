@@ -167,20 +167,6 @@ class MainActivity : Activity() {
         setOnClickListener { onClick() }
     }
 
-    private fun chip(label: String, onClick: () -> Unit): TextView = TextView(this).apply {
-        text = label
-        textSize = 16f
-        setTextColor(Color.WHITE)
-        gravity = Gravity.CENTER
-        typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)
-        setPadding(dp(22), 0, dp(22), 0)
-        isFocusable = true
-        isClickable = true
-        background = focusBg(Color.argb(70, 255, 255, 255), Color.WHITE, 22, accent)
-        setOnFocusChangeListener { v, f -> (v as TextView).setTextColor(if (f) accent else Color.WHITE) }
-        setOnClickListener { onClick() }
-    }
-
     private fun pill(fill: Int, stroke: Int) = GradientDrawable().apply {
         setColor(fill)
         cornerRadius = dp(32).toFloat()
@@ -267,7 +253,7 @@ class MainActivity : Activity() {
             setHintTextColor(Color.rgb(125, 130, 138))
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setSingleLine(true)
-            imeOptions = EditorInfo.IME_ACTION_GO
+            imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
             background = null
             setPadding(dp(14), 0, dp(8), 0)
             nextFocusUpId = menuId
@@ -283,24 +269,9 @@ class MainActivity : Activity() {
         mic.nextFocusUpId = menuId
         searchWrap.addView(mic, LinearLayout.LayoutParams(dp(48), dp(48)))
 
-        val pillWidth = minOf(resources.displayMetrics.widthPixels - dp(64), dp(760))
+        val pillWidth = minOf(resources.displayMetrics.widthPixels - dp(96), dp(1200))
         column.addView(searchWrap, LinearLayout.LayoutParams(pillWidth, dp(64)).apply { topMargin = dp(32) })
 
-        val chips = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-        }
-        listOf(
-            "YouTube" to "https://www.youtube.com",
-            "Google" to "https://www.google.com",
-            "Wikipedia" to "https://ru.wikipedia.org",
-            "Яндекс" to "https://ya.ru"
-        ).forEach { (label, url) ->
-            chips.addView(chip(label) { navigate(url) }, LinearLayout.LayoutParams(-2, dp(44)).apply {
-                marginStart = dp(6); marginEnd = dp(6)
-            })
-        }
-        column.addView(chips, LinearLayout.LayoutParams(-2, -2).apply { topMargin = dp(28) })
         home.addView(column, FrameLayout.LayoutParams(-1, -2, Gravity.CENTER))
 
         val menu = iconButton(
@@ -500,7 +471,7 @@ class MainActivity : Activity() {
             setText(webView.url ?: "")
             inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
             setSingleLine(true)
-            imeOptions = EditorInfo.IME_ACTION_GO
+            imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
             setSelectAllOnFocus(true)
             setPadding(dp(24), dp(12), dp(24), dp(12))
         }
@@ -647,7 +618,7 @@ class MainActivity : Activity() {
                     toast("Cookies и кэш очищены")
                 }
                 5 -> AlertDialog.Builder(this).setTitle("arsenaldo browser")
-                    .setMessage("Версия 0.3.0\nУправление пультом: стрелки двигают курсор, OK — клик.")
+                    .setMessage("Версия 0.3.1\nУправление пультом: стрелки двигают курсор, OK — клик.")
                     .setPositiveButton("ОК", null).show()
             }
         }.show()
