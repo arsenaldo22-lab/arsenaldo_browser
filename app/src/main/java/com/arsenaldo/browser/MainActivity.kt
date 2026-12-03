@@ -1,10 +1,12 @@
 package com.arsenaldo.browser
 
 import android.app.Activity
+import android.Manifest
 import android.app.Dialog
 import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
@@ -13,6 +15,7 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
@@ -72,8 +75,12 @@ class MainActivity : Activity() {
         val detail: String? = null,
         val toggle: (() -> Boolean)? = null,
         val on: Boolean = false,
-        val action: (() -> Unit)? = null
+        val action: (() -> Unit)? = null,
+        val progress: Int = -1
     )
+
+    private class DlInfo(val id: Long, val name: String, val status: Int, val total: Long, val done: Long, val mime: String?)
+    private class PendingDl(val url: String, val ua: String?, val cd: String?, val mime: String?)
 
     private val accent = Color.rgb(36, 107, 253)
     private val ink = Color.rgb(60, 64, 70)
@@ -88,6 +95,14 @@ class MainActivity : Activity() {
     private var urlEditing = false
     private lateinit var progress: ProgressBar
     private lateinit var cursor: View
+    private lateinit var dlChip: LinearLayout
+    private lateinit var dlChipText: TextView
+    private lateinit var dlChipBar: ProgressBar
+    private var pendingDl: PendingDl? = null
+    private var polling = false
+    private val lastStatus = mutableMapOf<Long, Int>()
+    private val pollRunnable = Runnable { pollDownloads() }
+    private val hideChip = Runnable { dlChip.visibility = View.GONE }
 
     private val tabs = mutableListOf<Tab>()
     private var cur = 0
@@ -206,6 +221,43 @@ class MainActivity : Activity() {
         }
         buildHome()
         buildBrowser()
+
+        // Индикатор загрузки
+        dlChipText = TextView(this).apply {
+            textSize = 15f
+            setTextColor(Color.WHITE)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+        }
+        dlChipBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+            max = 100
+            progressTintList = ColorStateList.valueOf(Color.WHITE)
+            progressBackgroundTintList = ColorStateList.valueOf(Color.argb(70, 255, 255, 255))
+        }
+        val chipColumn = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(dlChipText, LinearLayout.LayoutParams(-1, -2))
+            addView(dlChipBar, LinearLayout.LayoutParams(-1, dp(4)).apply { topMargin = dp(6) })
+        }
+        dlChip = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.argb(235, 32, 36, 44))
+                cornerRadius = dp(16).toFloat()
+            }
+            setPadding(dp(16), dp(12), dp(16), dp(12))
+            elevation = dp(8).toFloat()
+            visibility = View.GONE
+            addView(ImageView(this@MainActivity).apply {
+                setImageResource(R.drawable.ic_download)
+                setColorFilter(Color.WHITE)
+            }, LinearLayout.LayoutParams(dp(22), dp(22)).apply { marginEnd = dp(12) })
+            addView(chipColumn, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        root.addView(dlChip, FrameLayout.LayoutParams(dp(380), -2, Gravity.BOTTOM or Gravity.END).apply {
+            marginEnd = dp(24); bottomMargin = dp(24)
+        })
 
         // Виртуальный курсор (поверх всего)
         cursor = View(this).apply {
@@ -552,14 +604,31 @@ class MainActivity : Activity() {
             setImageResource(item.icon)
             setColorFilter(ink)
         }, LinearLayout.LayoutParams(dp(24), dp(24)))
-        row.addView(TextView(this).apply {
+        val labelView = TextView(this).apply {
             text = item.label
             textSize = 17f
             setTextColor(Color.rgb(32, 33, 36))
             maxLines = 1
             ellipsize = TextUtils.TruncateAt.END
-            setPadding(dp(16), 0, dp(8), 0)
-        }, LinearLayout.LayoutParams(0, -2, 1f))
+        }
+        if (item.progress >= 0) {
+            val col = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(dp(16), 0, dp(8), 0)
+            }
+            col.addView(labelView, LinearLayout.LayoutParams(-1, -2))
+            col.addView(ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply {
+                max = 100
+                setProgress(item.progress)
+                progressTintList = ColorStateList.valueOf(accent)
+                progressBackgroundTintList = ColorStateList.valueOf(Color.rgb(225, 230, 238))
+            }, LinearLayout.LayoutParams(-1, dp(4)).apply { topMargin = dp(4) })
+            row.addView(col, LinearLayout.LayoutParams(0, -2, 1f))
+        } else {
+            labelView.setPadding(dp(16), 0, dp(8), 0)
+            row.addView(labelView, LinearLayout.LayoutParams(0, -2, 1f))
+        }
 
         val tg = item.toggle
         var sw: FrameLayout? = null
@@ -728,21 +797,51 @@ class MainActivity : Activity() {
     }
 
     private fun showDownloads() {
-        val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
-        val files = dir?.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: emptyList()
-        if (files.isEmpty()) { toast("Загрузок пока нет"); return }
-        showPanel("Загрузки", files.map { f ->
-            MenuItem(R.drawable.ic_file, f.name, detail = "${f.length() / 1024} КБ", action = { confirmDelete(f) })
-        })
+        val list = queryDownloads()
+        if (list.isEmpty()) { toast("Загрузок пока нет"); return }
+        val items = list.map { d ->
+            MenuItem(
+                R.drawable.ic_file, d.name,
+                detail = downloadStateText(d),
+                progress = if (isActiveDl(d) && d.total > 0) pct(d) else -1,
+                action = { downloadActions(d) }
+            )
+        }
+        showPanel("Загрузки", items, subtitle = "Файлы сохраняются в папку Download")
     }
 
-    private fun confirmDelete(file: File) {
-        showPanel("Удалить файл?", listOf(
-            MenuItem(R.drawable.ic_trash, "Удалить", action = {
-                toast(if (file.delete()) "Файл удалён" else "Не удалось удалить")
-            }),
-            MenuItem(R.drawable.ic_close, "Отмена")
-        ), subtitle = file.name)
+    private fun downloadActions(d: DlInfo) {
+        val items = mutableListOf<MenuItem>()
+        if (d.status == DownloadManager.STATUS_SUCCESSFUL) {
+            items.add(MenuItem(R.drawable.ic_file, "Открыть", action = { openDownload(d) }))
+            items.add(MenuItem(R.drawable.ic_trash, "Удалить файл", action = { removeDownload(d, "Файл удалён") }))
+        } else if (isActiveDl(d)) {
+            items.add(MenuItem(R.drawable.ic_close, "Отменить загрузку", action = { removeDownload(d, "Загрузка отменена") }))
+        } else {
+            items.add(MenuItem(R.drawable.ic_trash, "Убрать из списка", action = { removeDownload(d, "Убрано") }))
+        }
+        items.add(MenuItem(R.drawable.ic_back, "Назад", action = { showDownloads() }))
+        showPanel(d.name, items, subtitle = downloadStateText(d))
+    }
+
+    private fun removeDownload(d: DlInfo, message: String) {
+        try { dm().remove(d.id) } catch (_: Exception) {}
+        saveIds(loadIds().filter { it != d.id })
+        lastStatus.remove(d.id)
+        toast(message)
+    }
+
+    private fun openDownload(d: DlInfo) {
+        val uri = try { dm().getUriForDownloadedFile(d.id) } catch (_: Exception) { null }
+        if (uri == null) { toast("Файл не найден"); return }
+        try {
+            startActivity(Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(uri, d.mime ?: "*/*")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+            })
+        } catch (_: Exception) {
+            toast("Нет приложения для открытия. Файл лежит в папке Download")
+        }
     }
 
     private fun showSettings() {
@@ -779,7 +878,7 @@ class MainActivity : Activity() {
                 showPanel(
                     "arsenaldo browser",
                     listOf(MenuItem(R.drawable.ic_close, "Закрыть")),
-                    subtitle = "Версия 0.5.0. Стрелки на пульте двигают курсор, OK — клик."
+                    subtitle = "Версия 0.5.1. Стрелки на пульте двигают курсор, OK — клик."
                 )
             })
         ))
@@ -787,21 +886,154 @@ class MainActivity : Activity() {
 
     // ======================= Загрузки =======================
 
+    private fun dm() = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+
+    private fun loadIds(): List<Long> =
+        prefs.getString("dlIds", "")?.split(",")?.mapNotNull { it.toLongOrNull() } ?: emptyList()
+
+    private fun saveIds(ids: List<Long>) {
+        prefs.edit().putString("dlIds", ids.takeLast(30).joinToString(",")).apply()
+    }
+
+    private fun isActiveDl(d: DlInfo) =
+        d.status == DownloadManager.STATUS_PENDING || d.status == DownloadManager.STATUS_RUNNING ||
+            d.status == DownloadManager.STATUS_PAUSED
+
+    private fun pct(d: DlInfo): Int = if (d.total > 0) (d.done * 100 / d.total).toInt().coerceIn(0, 100) else 0
+
+    private fun fmtSize(bytes: Long): String =
+        if (bytes < 1024 * 1024) "${bytes / 1024} КБ"
+        else String.format(Locale.getDefault(), "%.1f МБ", bytes / 1048576.0)
+
+    private fun downloadStateText(d: DlInfo): String = when (d.status) {
+        DownloadManager.STATUS_SUCCESSFUL -> "готово · " + fmtSize(d.total)
+        DownloadManager.STATUS_FAILED -> "ошибка"
+        DownloadManager.STATUS_PAUSED -> "пауза"
+        DownloadManager.STATUS_PENDING -> "ожидание"
+        else -> if (d.total > 0) "${pct(d)}%" else fmtSize(d.done)
+    }
+
+    private fun queryDownloads(): List<DlInfo> {
+        val ids = loadIds()
+        if (ids.isEmpty()) return emptyList()
+        val out = mutableListOf<DlInfo>()
+        try {
+            dm().query(DownloadManager.Query().setFilterById(*ids.toLongArray()))?.use { c ->
+                val iId = c.getColumnIndex(DownloadManager.COLUMN_ID)
+                val iTitle = c.getColumnIndex(DownloadManager.COLUMN_TITLE)
+                val iStatus = c.getColumnIndex(DownloadManager.COLUMN_STATUS)
+                val iTotal = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
+                val iDone = c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
+                val iMime = c.getColumnIndex(DownloadManager.COLUMN_MEDIA_TYPE)
+                while (c.moveToNext()) {
+                    out.add(
+                        DlInfo(
+                            c.getLong(iId), c.getString(iTitle) ?: "файл", c.getInt(iStatus),
+                            c.getLong(iTotal), c.getLong(iDone), c.getString(iMime)
+                        )
+                    )
+                }
+            }
+        } catch (_: Exception) {
+        }
+        return out.sortedByDescending { it.id }
+    }
+
     private fun startDownload(url: String, ua: String?, cd: String?, mime: String?) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.Q &&
+            checkSelfPermission(Manifest.permission.WRITE_EXTERNAL_STORAGE) != PackageManager.PERMISSION_GRANTED
+        ) {
+            pendingDl = PendingDl(url, ua, cd, mime)
+            requestPermissions(arrayOf(Manifest.permission.WRITE_EXTERNAL_STORAGE), 77)
+            return
+        }
+        enqueueDownload(url, ua, cd, mime)
+    }
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, grantResults: IntArray) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == 77) {
+            val p = pendingDl
+            pendingDl = null
+            if (p != null) {
+                if (grantResults.firstOrNull() == PackageManager.PERMISSION_GRANTED) {
+                    enqueueDownload(p.url, p.ua, p.cd, p.mime)
+                } else {
+                    toast("Нет разрешения на сохранение файлов")
+                }
+            }
+        }
+    }
+
+    private fun enqueueDownload(url: String, ua: String?, cd: String?, mime: String?) {
         try {
             val name = URLUtil.guessFileName(url, cd, mime)
             val req = DownloadManager.Request(Uri.parse(url)).apply {
+                setTitle(name)
                 if (!mime.isNullOrBlank()) setMimeType(mime)
                 if (!ua.isNullOrBlank()) addRequestHeader("User-Agent", ua)
                 CookieManager.getInstance().getCookie(url)?.let { addRequestHeader("Cookie", it) }
+                webView.url?.let { addRequestHeader("Referer", it) }
                 setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                setDestinationInExternalFilesDir(this@MainActivity, Environment.DIRECTORY_DOWNLOADS, name)
+                setVisibleInDownloadsUi(true)
+                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
             }
-            (getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager).enqueue(req)
+            val id = dm().enqueue(req)
+            saveIds(loadIds() + id)
+            lastStatus[id] = DownloadManager.STATUS_PENDING
             toast("Загрузка начата: $name")
+            showChip(name, 0, false)
+            startPolling()
         } catch (e: Exception) {
             toast("Не удалось начать загрузку")
         }
+    }
+
+    private fun showChip(text: String, percent: Int, indeterminate: Boolean) {
+        handler.removeCallbacks(hideChip)
+        dlChipText.text = text
+        dlChipBar.isIndeterminate = indeterminate
+        if (!indeterminate) dlChipBar.progress = percent
+        dlChip.visibility = View.VISIBLE
+    }
+
+    private fun startPolling() {
+        if (!polling) {
+            polling = true
+            handler.post(pollRunnable)
+        }
+    }
+
+    private fun pollDownloads() {
+        val list = queryDownloads()
+        for (d in list) {
+            val prev = lastStatus[d.id]
+            if (prev != null && prev != d.status) {
+                if (d.status == DownloadManager.STATUS_SUCCESSFUL) {
+                    toast("Файл сохранён в папку Download: ${d.name}")
+                    showChip("Готово: ${d.name}", 100, false)
+                    handler.postDelayed(hideChip, 6000)
+                } else if (d.status == DownloadManager.STATUS_FAILED) {
+                    toast("Ошибка загрузки: ${d.name}")
+                    showChip("Ошибка загрузки: ${d.name}", 0, false)
+                    handler.postDelayed(hideChip, 6000)
+                }
+            }
+            lastStatus[d.id] = d.status
+        }
+        val active = list.filter { isActiveDl(it) }
+        if (active.isEmpty()) {
+            polling = false
+            return
+        }
+        val d = active.first()
+        val extra = if (active.size > 1) " (+${active.size - 1})" else ""
+        if (d.total > 0) {
+            showChip("${d.name} · ${pct(d)}%$extra", pct(d), false)
+        } else {
+            showChip("${d.name} · ${fmtSize(d.done)}$extra", 0, true)
+        }
+        handler.postDelayed(pollRunnable, 700)
     }
 
     // ======================= Голосовой поиск =======================
