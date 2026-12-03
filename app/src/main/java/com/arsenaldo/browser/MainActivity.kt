@@ -1,7 +1,7 @@
 package com.arsenaldo.browser
 
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.Dialog
 import android.app.DownloadManager
 import android.content.Context
 import android.content.Intent
@@ -9,6 +9,7 @@ import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.graphics.Typeface
+import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
@@ -26,8 +27,10 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
+import android.view.Window
 import android.view.WindowManager
 import android.view.inputmethod.EditorInfo
+import android.view.inputmethod.InputMethodManager
 import android.webkit.CookieManager
 import android.webkit.PermissionRequest
 import android.webkit.URLUtil
@@ -42,6 +45,7 @@ import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ProgressBar
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import java.io.ByteArrayInputStream
@@ -62,6 +66,15 @@ class MainActivity : Activity() {
 
     private class Tab(val web: WebView, var title: String = "Новая вкладка")
 
+    private class MenuItem(
+        val icon: Int,
+        val label: String,
+        val detail: String? = null,
+        val toggle: (() -> Boolean)? = null,
+        val on: Boolean = false,
+        val action: (() -> Unit)? = null
+    )
+
     private val accent = Color.rgb(36, 107, 253)
     private val ink = Color.rgb(60, 64, 70)
     private val softBlue = Color.rgb(220, 233, 255)
@@ -71,7 +84,8 @@ class MainActivity : Activity() {
     private lateinit var browser: LinearLayout
     private lateinit var toolbar: LinearLayout
     private lateinit var addressBar: EditText
-    private lateinit var urlText: TextView
+    private lateinit var urlField: EditText
+    private var urlEditing = false
     private lateinit var progress: ProgressBar
     private lateinit var cursor: View
 
@@ -209,14 +223,19 @@ class MainActivity : Activity() {
     }
 
     private fun buildHome() {
-        home = FrameLayout(this)
+        home = FrameLayout(this).apply {
+            clipChildren = false
+            clipToPadding = false
+        }
         val menuId = View.generateViewId()
         val addrId = View.generateViewId()
 
         val column = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             gravity = Gravity.CENTER_HORIZONTAL
-            setPadding(dp(32), 0, dp(32), 0)
+            clipChildren = false
+            clipToPadding = false
+            setPadding(dp(32), 0, dp(32), dp(40))
         }
 
         val title = TextView(this).apply {
@@ -230,7 +249,7 @@ class MainActivity : Activity() {
         }
         column.addView(title, LinearLayout.LayoutParams(-2, -2))
 
-        val pillNormal = pill(Color.argb(240, 255, 255, 255), Color.TRANSPARENT)
+        val pillNormal = pill(Color.WHITE, Color.TRANSPARENT)
         val pillFocused = pill(Color.WHITE, accent)
         val searchWrap = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -308,19 +327,38 @@ class MainActivity : Activity() {
         toolbar.addView(barButton(R.drawable.ic_reload, "Обновить") { webView.reload() }, LinearLayout.LayoutParams(dp(44), dp(44)))
         toolbar.addView(barButton(R.drawable.ic_home, "На главную") { showHome() }, LinearLayout.LayoutParams(dp(44), dp(44)))
 
-        urlText = TextView(this).apply {
+        urlField = EditText(this).apply {
+            hint = "Адрес или поисковый запрос"
             textSize = 15f
             setTextColor(ink)
-            maxLines = 1
+            setHintTextColor(Color.rgb(125, 130, 138))
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
+            setSingleLine(true)
             ellipsize = TextUtils.TruncateAt.END
+            imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
             gravity = Gravity.CENTER_VERTICAL
             setPadding(dp(18), 0, dp(18), 0)
-            isFocusable = true
-            isClickable = true
+            isCursorVisible = false
             background = focusBg(Color.rgb(240, 243, 248), softBlue, 22, accent)
-            setOnClickListener { showUrlDialog() }
+            setOnClickListener { startUrlEdit() }
+            setOnEditorActionListener { _, _, _ ->
+                val q = text.toString()
+                stopUrlEdit()
+                navigate(q)
+                true
+            }
+            setOnFocusChangeListener { _, f -> if (!f && urlEditing) stopUrlEdit() }
+            setOnKeyListener { v, keyCode, ev ->
+                if (!urlEditing && ev.action == KeyEvent.ACTION_DOWN &&
+                    (keyCode == KeyEvent.KEYCODE_DPAD_LEFT || keyCode == KeyEvent.KEYCODE_DPAD_RIGHT)
+                ) {
+                    v.focusSearch(if (keyCode == KeyEvent.KEYCODE_DPAD_LEFT) View.FOCUS_LEFT else View.FOCUS_RIGHT)
+                        ?.requestFocus()
+                    true
+                } else false
+            }
         }
-        toolbar.addView(urlText, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
+        toolbar.addView(urlField, LinearLayout.LayoutParams(0, dp(44), 1f).apply {
             marginStart = dp(8); marginEnd = dp(8)
         })
         toolbar.addView(barButton(R.drawable.ic_more, "Меню страницы") { showPageMenu() }, LinearLayout.LayoutParams(dp(44), dp(44)))
@@ -403,7 +441,7 @@ class MainActivity : Activity() {
         (w.parent as? ViewGroup)?.removeView(w)
         browser.addView(w, WEB_SLOT, LinearLayout.LayoutParams(-1, 0, 1f))
         w.onResume()
-        urlText.text = pretty(w.url)
+        updateUrlField(w.url)
         progress.visibility = View.INVISIBLE
         currentHost = hostOf(w.url)
         if (isBlankUrl(w.url)) {
@@ -448,103 +486,222 @@ class MainActivity : Activity() {
         }
     }
 
-    private fun showTabs() {
-        val titles = tabs.mapIndexed { i, t ->
-            (if (i == cur) "● " else "    ") + t.title.ifBlank { "Новая вкладка" }
-        }.toMutableList()
-        titles.add("＋  Новая вкладка")
-        AlertDialog.Builder(this).setTitle("Вкладки (${tabs.size})")
-            .setItems(titles.toTypedArray()) { _, i ->
-                if (i == tabs.size) newTab() else tabActions(i)
-            }.show()
+    // ======================= Адресная строка =======================
+
+    private fun imm() = getSystemService(Context.INPUT_METHOD_SERVICE) as InputMethodManager
+
+    private fun updateUrlField(url: String?) {
+        if (!urlEditing) urlField.setText(pretty(url))
     }
 
-    private fun tabActions(i: Int) {
-        AlertDialog.Builder(this).setTitle(tabs[i].title.ifBlank { "Вкладка" })
-            .setItems(arrayOf("Перейти", "Закрыть вкладку")) { _, which ->
-                if (which == 0) switchTab(i) else closeTab(i)
-            }.show()
+    private fun startUrlEdit() {
+        urlEditing = true
+        urlField.isCursorVisible = true
+        val u = webView.url
+        urlField.setText(if (isBlankUrl(u)) "" else u)
+        urlField.selectAll()
+        imm().showSoftInput(urlField, 0)
     }
 
-    private fun showUrlDialog() {
-        val input = EditText(this).apply {
-            setText(webView.url ?: "")
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI
-            setSingleLine(true)
-            imeOptions = EditorInfo.IME_ACTION_GO or EditorInfo.IME_FLAG_NO_EXTRACT_UI or EditorInfo.IME_FLAG_NO_FULLSCREEN
-            setSelectAllOnFocus(true)
-            setPadding(dp(24), dp(12), dp(24), dp(12))
+    private fun stopUrlEdit() {
+        urlEditing = false
+        urlField.isCursorVisible = false
+        imm().hideSoftInputFromWindow(urlField.windowToken, 0)
+        urlField.setText(pretty(webView.url))
+    }
+
+    // ======================= Графические меню =======================
+
+    private fun makeSwitch(on: Boolean): FrameLayout {
+        val sw = FrameLayout(this)
+        val knob = View(this).apply {
+            background = GradientDrawable().apply {
+                shape = GradientDrawable.OVAL
+                setColor(Color.WHITE)
+            }
+            elevation = dp(2).toFloat()
         }
-        val dialog = AlertDialog.Builder(this)
-            .setTitle("Адрес или поисковый запрос")
-            .setView(input)
-            .setPositiveButton("Перейти") { _, _ -> navigate(input.text.toString()) }
-            .setNegativeButton("Отмена", null)
-            .create()
-        input.setOnEditorActionListener { _, _, _ ->
-            dialog.dismiss()
-            navigate(input.text.toString())
-            true
+        sw.addView(knob, FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER_VERTICAL))
+        setSwitch(sw, on)
+        return sw
+    }
+
+    private fun setSwitch(sw: FrameLayout, on: Boolean) {
+        sw.background = GradientDrawable().apply {
+            setColor(if (on) accent else Color.rgb(190, 196, 205))
+            cornerRadius = dp(14).toFloat()
         }
-        dialog.window?.setSoftInputMode(WindowManager.LayoutParams.SOFT_INPUT_STATE_VISIBLE)
+        val knob = sw.getChildAt(0)
+        val lp = knob.layoutParams as FrameLayout.LayoutParams
+        lp.gravity = Gravity.CENTER_VERTICAL or (if (on) Gravity.END else Gravity.START)
+        lp.marginStart = if (on) 0 else dp(3)
+        lp.marginEnd = if (on) dp(3) else 0
+        knob.layoutParams = lp
+    }
+
+    private fun menuRow(dialog: Dialog, item: MenuItem): View {
+        val row = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(14), 0, dp(14), 0)
+            isFocusable = true
+            isClickable = true
+            background = focusBg(Color.TRANSPARENT, softBlue, 14, accent)
+        }
+        row.addView(ImageView(this).apply {
+            setImageResource(item.icon)
+            setColorFilter(ink)
+        }, LinearLayout.LayoutParams(dp(24), dp(24)))
+        row.addView(TextView(this).apply {
+            text = item.label
+            textSize = 17f
+            setTextColor(Color.rgb(32, 33, 36))
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(16), 0, dp(8), 0)
+        }, LinearLayout.LayoutParams(0, -2, 1f))
+
+        val tg = item.toggle
+        var sw: FrameLayout? = null
+        if (tg != null) {
+            sw = makeSwitch(item.on)
+            row.addView(sw, LinearLayout.LayoutParams(dp(48), dp(28)))
+        } else if (item.detail != null) {
+            row.addView(TextView(this).apply {
+                text = item.detail
+                textSize = 14f
+                setTextColor(Color.rgb(125, 130, 138))
+                maxLines = 1
+            }, LinearLayout.LayoutParams(-2, -2))
+        }
+        row.setOnClickListener {
+            if (tg != null) {
+                val state = tg()
+                sw?.let { setSwitch(it, state) }
+            } else {
+                dialog.dismiss()
+                item.action?.invoke()
+            }
+        }
+        return row
+    }
+
+    private fun showPanel(title: String, items: List<MenuItem>, subtitle: String? = null) {
+        val dialog = Dialog(this)
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE)
+        val card = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            background = GradientDrawable().apply {
+                setColor(Color.WHITE)
+                cornerRadius = dp(24).toFloat()
+            }
+            setPadding(dp(12), dp(18), dp(12), dp(12))
+        }
+        card.addView(TextView(this).apply {
+            text = title
+            textSize = 20f
+            setTextColor(Color.rgb(32, 33, 36))
+            typeface = Typeface.create("sans-serif-medium", Typeface.BOLD)
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dp(14), 0, dp(14), dp(if (subtitle == null) 10 else 4))
+        }, LinearLayout.LayoutParams(-1, -2))
+        if (subtitle != null) {
+            card.addView(TextView(this).apply {
+                text = subtitle
+                textSize = 14f
+                setTextColor(Color.rgb(110, 115, 122))
+                maxLines = 3
+                ellipsize = TextUtils.TruncateAt.END
+                setPadding(dp(14), 0, dp(14), dp(10))
+            }, LinearLayout.LayoutParams(-1, -2))
+        }
+        val list = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        items.forEach { item ->
+            list.addView(menuRow(dialog, item), LinearLayout.LayoutParams(-1, dp(56)).apply { topMargin = dp(2) })
+        }
+        val scroll = ScrollView(this).apply { addView(list) }
+        val chrome = dp(48) + dp(90) + (if (subtitle != null) dp(50) else 0)
+        val maxList = resources.displayMetrics.heightPixels - chrome
+        card.addView(scroll, LinearLayout.LayoutParams(-1, minOf(items.size * dp(58), maxList)))
+
+        dialog.setContentView(card)
+        dialog.window?.apply {
+            setBackgroundDrawable(ColorDrawable(Color.TRANSPARENT))
+            addFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND)
+            setGravity(Gravity.TOP or Gravity.END)
+            val lp = attributes
+            lp.x = dp(24)
+            lp.y = dp(24)
+            lp.dimAmount = 0.45f
+            attributes = lp
+            setLayout(
+                minOf(dp(440), resources.displayMetrics.widthPixels - dp(48)),
+                WindowManager.LayoutParams.WRAP_CONTENT
+            )
+        }
         dialog.show()
     }
 
     // ======================= Меню =======================
 
     private fun showMainMenu() {
-        val items = arrayOf("Вкладки (${tabs.size})", "Избранное", "История", "Загрузки", "Настройки")
-        AlertDialog.Builder(this).setItems(items) { _, which ->
-            when (which) {
-                0 -> showTabs()
-                1 -> showBookmarks()
-                2 -> showHistory()
-                3 -> showDownloads()
-                4 -> showSettings()
-            }
-        }.show()
+        showPanel("Меню", listOf(
+            MenuItem(R.drawable.ic_tab, "Вкладки", detail = "${tabs.size}", action = { showTabs() }),
+            MenuItem(R.drawable.ic_bookmark, "Избранное", action = { showBookmarks() }),
+            MenuItem(R.drawable.ic_history, "История", action = { showHistory() }),
+            MenuItem(R.drawable.ic_download, "Загрузки", action = { showDownloads() }),
+            MenuItem(R.drawable.ic_settings, "Настройки", action = { showSettings() })
+        ))
     }
 
     private fun showPageMenu() {
-        val siteAllowed = currentHost.isNotEmpty() && allowSites.contains(currentHost)
-        val items = arrayOf(
-            "На главную",
-            "Новая вкладка",
-            "Вкладки (${tabs.size})",
-            "Добавить в избранное",
-            "Избранное",
-            "История",
-            if (siteAllowed) "Реклама на этом сайте: разрешена" else "Реклама на этом сайте: блокируется",
-            "Загрузки",
-            "Настройки"
-        )
-        AlertDialog.Builder(this).setItems(items) { _, which ->
-            when (which) {
-                0 -> showHome()
-                1 -> newTab()
-                2 -> showTabs()
-                3 -> addBookmark()
-                4 -> showBookmarks()
-                5 -> showHistory()
-                6 -> toggleSiteAds()
-                7 -> showDownloads()
-                8 -> showSettings()
-            }
-        }.show()
+        val blocked = !(currentHost.isNotEmpty() && allowSites.contains(currentHost))
+        showPanel("Страница", listOf(
+            MenuItem(R.drawable.ic_home, "На главную", action = { showHome() }),
+            MenuItem(R.drawable.ic_plus, "Новая вкладка", action = { newTab() }),
+            MenuItem(R.drawable.ic_tab, "Вкладки", detail = "${tabs.size}", action = { showTabs() }),
+            MenuItem(R.drawable.ic_star, "Добавить в избранное", action = { addBookmark() }),
+            MenuItem(R.drawable.ic_bookmark, "Избранное", action = { showBookmarks() }),
+            MenuItem(R.drawable.ic_history, "История", action = { showHistory() }),
+            MenuItem(R.drawable.ic_shield, "Блокировать рекламу на сайте", toggle = { toggleSiteAds() }, on = blocked),
+            MenuItem(R.drawable.ic_download, "Загрузки", action = { showDownloads() }),
+            MenuItem(R.drawable.ic_settings, "Настройки", action = { showSettings() })
+        ))
     }
 
-    private fun toggleSiteAds() {
-        val host = currentHost
-        if (host.isEmpty()) { toast("Сайт не открыт"); return }
-        if (allowSites.contains(host)) {
-            allowSites.remove(host)
-            toast("Реклама на $host блокируется")
-        } else {
-            allowSites.add(host)
-            toast("Реклама на $host разрешена")
+    private fun showTabs() {
+        val items = mutableListOf<MenuItem>()
+        tabs.forEachIndexed { i, t ->
+            items.add(
+                MenuItem(
+                    R.drawable.ic_tab, t.title.ifBlank { "Новая вкладка" },
+                    detail = if (i == cur) "текущая" else null,
+                    action = { tabActions(i) }
+                )
+            )
         }
+        items.add(MenuItem(R.drawable.ic_plus, "Новая вкладка", action = { newTab() }))
+        showPanel("Вкладки (${tabs.size})", items)
+    }
+
+    private fun tabActions(i: Int) {
+        if (i !in tabs.indices) return
+        showPanel(tabs[i].title.ifBlank { "Вкладка" }, listOf(
+            MenuItem(R.drawable.ic_tab, "Перейти", action = { switchTab(i) }),
+            MenuItem(R.drawable.ic_close, "Закрыть вкладку", action = { closeTab(i) })
+        ))
+    }
+
+    /** Возвращает true, если реклама на сайте теперь блокируется. */
+    private fun toggleSiteAds(): Boolean {
+        val host = currentHost
+        if (host.isEmpty()) { toast("Сайт не открыт"); return true }
+        val nowBlocked = allowSites.contains(host)
+        if (nowBlocked) allowSites.remove(host) else allowSites.add(host)
         prefs.edit().putStringSet("adAllow", allowSites.toSet()).apply()
         webView.reload()
+        return nowBlocked
     }
 
     private fun addBookmark() {
@@ -556,72 +713,76 @@ class MainActivity : Activity() {
     }
 
     private fun showBookmarks() {
-        val values = bookmarks.toTypedArray()
-        if (values.isEmpty()) { toast("Избранное пока пусто"); return }
-        AlertDialog.Builder(this).setTitle("Избранное")
-            .setItems(values) { _, i -> navigate(values[i]) }.show()
+        if (bookmarks.isEmpty()) { toast("Избранное пока пусто"); return }
+        showPanel("Избранное", bookmarks.toList().map { url ->
+            MenuItem(R.drawable.ic_bookmark, pretty(url), action = { navigate(url) })
+        })
     }
 
     private fun showHistory() {
-        val values = history.distinct().takeLast(50).reversed().toTypedArray()
+        val values = history.distinct().takeLast(50).reversed()
         if (values.isEmpty()) { toast("История пока пуста"); return }
-        AlertDialog.Builder(this).setTitle("История")
-            .setItems(values) { _, i -> navigate(values[i]) }.show()
+        showPanel("История", values.map { url ->
+            MenuItem(R.drawable.ic_history, pretty(url), action = { navigate(url) })
+        })
     }
 
     private fun showDownloads() {
         val dir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS)
         val files = dir?.listFiles()?.filter { it.isFile }?.sortedByDescending { it.lastModified() } ?: emptyList()
         if (files.isEmpty()) { toast("Загрузок пока нет"); return }
-        val names = files.map { "${it.name}  (${it.length() / 1024} КБ)" }.toTypedArray()
-        AlertDialog.Builder(this).setTitle("Загрузки")
-            .setItems(names) { _, i -> confirmDelete(files[i]) }.show()
+        showPanel("Загрузки", files.map { f ->
+            MenuItem(R.drawable.ic_file, f.name, detail = "${f.length() / 1024} КБ", action = { confirmDelete(f) })
+        })
     }
 
     private fun confirmDelete(file: File) {
-        AlertDialog.Builder(this).setTitle("Удалить файл?").setMessage(file.name)
-            .setPositiveButton("Удалить") { _, _ ->
+        showPanel("Удалить файл?", listOf(
+            MenuItem(R.drawable.ic_trash, "Удалить", action = {
                 toast(if (file.delete()) "Файл удалён" else "Не удалось удалить")
-            }
-            .setNegativeButton("Отмена", null).show()
+            }),
+            MenuItem(R.drawable.ic_close, "Отмена")
+        ), subtitle = file.name)
     }
 
     private fun showSettings() {
-        val items = arrayOf(
-            "Блокировка рекламы: " + (if (adBlockOn) "вкл" else "выкл"),
-            "Режим ПК-сайта: " + (if (desktopMode) "вкл" else "выкл"),
-            "Очистить историю",
-            "Очистить избранное",
-            "Очистить cookies и кэш",
-            "О браузере"
-        )
-        AlertDialog.Builder(this).setTitle("Настройки").setItems(items) { _, which ->
-            when (which) {
-                0 -> {
-                    adBlockOn = !adBlockOn
-                    prefs.edit().putBoolean("adblock", adBlockOn).apply()
-                    toast("Блокировка рекламы: " + (if (adBlockOn) "включена" else "выключена"))
-                }
-                1 -> {
-                    desktopMode = !desktopMode
-                    prefs.edit().putBoolean("desktop", desktopMode).apply()
-                    tabs.forEach { it.web.settings.userAgentString = if (desktopMode) DESKTOP_UA else null }
-                    if (!isBlankUrl(webView.url)) webView.reload()
-                    toast("Режим ПК-сайта: " + (if (desktopMode) "включён" else "выключен"))
-                }
-                2 -> { history.clear(); prefs.edit().remove("history").apply(); toast("История очищена") }
-                3 -> { bookmarks.clear(); prefs.edit().remove("bookmarks").apply(); toast("Избранное очищено") }
-                4 -> {
-                    CookieManager.getInstance().removeAllCookies(null)
-                    WebStorage.getInstance().deleteAllData()
-                    tabs.forEach { it.web.clearCache(true) }
-                    toast("Cookies и кэш очищены")
-                }
-                5 -> AlertDialog.Builder(this).setTitle("arsenaldo browser")
-                    .setMessage("Версия 0.3.1\nУправление пультом: стрелки двигают курсор, OK — клик.")
-                    .setPositiveButton("ОК", null).show()
-            }
-        }.show()
+        showPanel("Настройки", listOf(
+            MenuItem(R.drawable.ic_shield, "Блокировка рекламы", toggle = {
+                adBlockOn = !adBlockOn
+                prefs.edit().putBoolean("adblock", adBlockOn).apply()
+                adBlockOn
+            }, on = adBlockOn),
+            MenuItem(R.drawable.ic_desktop, "Режим ПК-сайта", toggle = {
+                desktopMode = !desktopMode
+                prefs.edit().putBoolean("desktop", desktopMode).apply()
+                tabs.forEach { it.web.settings.userAgentString = if (desktopMode) DESKTOP_UA else null }
+                if (!isBlankUrl(webView.url)) webView.reload()
+                desktopMode
+            }, on = desktopMode),
+            MenuItem(R.drawable.ic_trash, "Очистить историю", action = {
+                history.clear()
+                prefs.edit().remove("history").apply()
+                toast("История очищена")
+            }),
+            MenuItem(R.drawable.ic_trash, "Очистить избранное", action = {
+                bookmarks.clear()
+                prefs.edit().remove("bookmarks").apply()
+                toast("Избранное очищено")
+            }),
+            MenuItem(R.drawable.ic_trash, "Очистить cookies и кэш", action = {
+                CookieManager.getInstance().removeAllCookies(null)
+                WebStorage.getInstance().deleteAllData()
+                tabs.forEach { it.web.clearCache(true) }
+                toast("Cookies и кэш очищены")
+            }),
+            MenuItem(R.drawable.ic_info, "О браузере", action = {
+                showPanel(
+                    "arsenaldo browser",
+                    listOf(MenuItem(R.drawable.ic_close, "Закрыть")),
+                    subtitle = "Версия 0.5.0. Стрелки на пульте двигают курсор, OK — клик."
+                )
+            })
+        ))
     }
 
     // ======================= Загрузки =======================
@@ -735,7 +896,7 @@ class MainActivity : Activity() {
         // Вверх от верхнего края страницы → на панель инструментов
         if (sy < 0 && customView == null && repeat == 0 && cy - top <= dp(6) && webView.scrollY == 0) {
             cursor.visibility = View.GONE
-            urlText.requestFocus()
+            urlField.requestFocus()
             return
         }
 
@@ -919,7 +1080,7 @@ class MainActivity : Activity() {
             super.onPageStarted(view, url, favicon)
             if (view !== webView) return
             currentHost = hostOf(url)
-            urlText.text = pretty(url)
+            updateUrlField(url)
             progress.progress = 0
             progress.visibility = View.VISIBLE
         }
@@ -927,7 +1088,7 @@ class MainActivity : Activity() {
         override fun onPageFinished(view: WebView?, url: String?) {
             super.onPageFinished(view, url)
             if (view === webView) {
-                urlText.text = pretty(url)
+                updateUrlField(url)
                 progress.visibility = View.INVISIBLE
             }
             if (!url.isNullOrBlank() && url.startsWith("http")) {
