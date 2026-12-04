@@ -4,6 +4,7 @@ import android.app.Activity
 import android.Manifest
 import android.app.Dialog
 import android.app.DownloadManager
+import android.content.ContentValues
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -14,13 +15,16 @@ import android.graphics.Typeface
 import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
+import android.os.ParcelFileDescriptor
 import android.os.SystemClock
+import android.provider.MediaStore
 import android.speech.RecognizerIntent
 import android.text.InputType
 import android.text.TextUtils
@@ -53,8 +57,19 @@ import android.widget.TextView
 import android.widget.Toast
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.io.FileOutputStream
+import java.io.IOException
+import java.io.RandomAccessFile
+import java.net.HttpURLConnection
+import java.net.SocketTimeoutException
+import java.net.URL
+import java.net.UnknownHostException
+import java.nio.ByteBuffer
+import java.nio.channels.FileChannel
 import java.util.Locale
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : Activity() {
 
@@ -63,6 +78,9 @@ class MainActivity : Activity() {
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         private const val WEB_SLOT = 2          // позиция WebView внутри browser (0 = панель, 1 = прогресс)
         private const val MAX_TABS = 8
+        private const val DL_RUNNING = 0
+        private const val DL_DONE = 1
+        private const val DL_FAILED = 2
         private const val JS_TOGGLE =
             "(function(){var v=document.querySelector('video');if(v){if(v.paused){v.play()}else{v.pause()}}})()"
     }
@@ -79,7 +97,32 @@ class MainActivity : Activity() {
         val progress: Int = -1
     )
 
-    private class DlInfo(val id: Long, val name: String, val status: Int, val total: Long, val done: Long, val mime: String?)
+    private class Seg(val start: Long, val end: Long) {
+        @Volatile var pos = start
+        @Volatile var finished = false
+    }
+
+    private class Cancelled : RuntimeException()
+
+    private class Dl(val id: Long, val url: String, var name: String, val ua: String?, val referer: String?) {
+        @Volatile var mime: String? = null
+        @Volatile var state = DL_RUNNING
+        @Volatile var total = -1L
+        val done = AtomicLong(0)
+        @Volatile var error: String? = null
+        @Volatile var uri: Uri? = null
+        @Volatile var path: String? = null
+        @Volatile var cancelled = false
+        @Volatile var notified = false
+        @Volatile var finalUrl: String = url
+        @Volatile var ranged = false
+        @Volatile var segs: List<Seg> = emptyList()
+        @Volatile var channel: FileChannel? = null
+        @Volatile var closer: (() -> Unit)? = null
+        @Volatile var speed = 0L
+        var lastDone = 0L
+        var lastT = SystemClock.elapsedRealtime()
+    }
     private class PendingDl(val url: String, val ua: String?, val cd: String?, val mime: String?)
 
     private val accent = Color.rgb(36, 107, 253)
@@ -100,7 +143,8 @@ class MainActivity : Activity() {
     private lateinit var dlChipBar: ProgressBar
     private var pendingDl: PendingDl? = null
     private var polling = false
-    private val lastStatus = mutableMapOf<Long, Int>()
+    private val downloads = CopyOnWriteArrayList<Dl>()
+    private var dlSeq = 1L
     private val pollRunnable = Runnable { pollDownloads() }
     private val hideChip = Runnable { dlChip.visibility = View.GONE }
 
@@ -145,6 +189,7 @@ class MainActivity : Activity() {
         history.addAll(prefs.getString("history", "")?.split("\n")?.filter { it.isNotBlank() } ?: emptyList())
         adBlockOn = prefs.getBoolean("adblock", true)
         desktopMode = prefs.getBoolean("desktop", true)
+        loadDoneDownloads()
         buildUi()
         showHome()
     }
@@ -797,42 +842,55 @@ class MainActivity : Activity() {
     }
 
     private fun showDownloads() {
-        val list = queryDownloads()
-        if (list.isEmpty()) { toast("Загрузок пока нет"); return }
-        val items = list.map { d ->
+        if (downloads.isEmpty()) { toast("Загрузок пока нет"); return }
+        val items = downloads.map { d ->
             MenuItem(
                 R.drawable.ic_file, d.name,
                 detail = downloadStateText(d),
-                progress = if (isActiveDl(d) && d.total > 0) pct(d) else -1,
+                progress = if (d.state == DL_RUNNING && d.total > 0) pct(d) else -1,
                 action = { downloadActions(d) }
             )
         }
         showPanel("Загрузки", items, subtitle = "Файлы сохраняются в папку Download")
     }
 
-    private fun downloadActions(d: DlInfo) {
+    private fun downloadActions(d: Dl) {
         val items = mutableListOf<MenuItem>()
-        if (d.status == DownloadManager.STATUS_SUCCESSFUL) {
-            items.add(MenuItem(R.drawable.ic_file, "Открыть", action = { openDownload(d) }))
-            items.add(MenuItem(R.drawable.ic_trash, "Удалить файл", action = { removeDownload(d, "Файл удалён") }))
-        } else if (isActiveDl(d)) {
-            items.add(MenuItem(R.drawable.ic_close, "Отменить загрузку", action = { removeDownload(d, "Загрузка отменена") }))
-        } else {
-            items.add(MenuItem(R.drawable.ic_trash, "Убрать из списка", action = { removeDownload(d, "Убрано") }))
+        when (d.state) {
+            DL_DONE -> {
+                items.add(MenuItem(R.drawable.ic_file, "Открыть", action = { openDownload(d) }))
+                items.add(MenuItem(R.drawable.ic_trash, "Удалить файл", action = { removeDownload(d, "Файл удалён") }))
+            }
+            DL_RUNNING -> items.add(MenuItem(R.drawable.ic_close, "Отменить загрузку", action = { removeDownload(d, "Загрузка отменена") }))
+            else -> items.add(MenuItem(R.drawable.ic_trash, "Убрать из списка", action = { removeDownload(d, "Убрано") }))
         }
         items.add(MenuItem(R.drawable.ic_back, "Назад", action = { showDownloads() }))
-        showPanel(d.name, items, subtitle = downloadStateText(d))
+        val sub = if (d.state == DL_FAILED) "Ошибка: " + (d.error ?: "неизвестная") else downloadStateText(d)
+        showPanel(d.name, items, subtitle = sub)
     }
 
-    private fun removeDownload(d: DlInfo, message: String) {
-        try { dm().remove(d.id) } catch (_: Exception) {}
-        saveIds(loadIds().filter { it != d.id })
-        lastStatus.remove(d.id)
+    private fun removeDownload(d: Dl, message: String) {
+        when (d.state) {
+            DL_RUNNING -> d.cancelled = true
+            DL_DONE -> deleteDownloadedFile(d)
+        }
+        downloads.remove(d)
+        saveDoneDownloads()
         toast(message)
     }
 
-    private fun openDownload(d: DlInfo) {
-        val uri = try { dm().getUriForDownloadedFile(d.id) } catch (_: Exception) { null }
+    private fun deleteDownloadedFile(d: Dl) {
+        try {
+            val path = d.path
+            val uri = d.uri
+            if (path != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) File(path).delete()
+            else if (uri != null) contentResolver.delete(uri, null, null)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun openDownload(d: Dl) {
+        val uri = d.uri
         if (uri == null) { toast("Файл не найден"); return }
         try {
             startActivity(Intent(Intent.ACTION_VIEW).apply {
@@ -878,7 +936,7 @@ class MainActivity : Activity() {
                 showPanel(
                     "arsenaldo browser",
                     listOf(MenuItem(R.drawable.ic_close, "Закрыть")),
-                    subtitle = "Версия 0.5.1. Стрелки на пульте двигают курсор, OK — клик."
+                    subtitle = "Версия 0.6.0. Стрелки на пульте двигают курсор, OK — клик."
                 )
             })
         ))
@@ -886,57 +944,60 @@ class MainActivity : Activity() {
 
     // ======================= Загрузки =======================
 
-    private fun dm() = getSystemService(Context.DOWNLOAD_SERVICE) as DownloadManager
+    // ---- собственный загрузчик: редиректы, докачка, до 4 потоков, понятные ошибки ----
 
-    private fun loadIds(): List<Long> =
-        prefs.getString("dlIds", "")?.split(",")?.mapNotNull { it.toLongOrNull() } ?: emptyList()
-
-    private fun saveIds(ids: List<Long>) {
-        prefs.edit().putString("dlIds", ids.takeLast(30).joinToString(",")).apply()
-    }
-
-    private fun isActiveDl(d: DlInfo) =
-        d.status == DownloadManager.STATUS_PENDING || d.status == DownloadManager.STATUS_RUNNING ||
-            d.status == DownloadManager.STATUS_PAUSED
-
-    private fun pct(d: DlInfo): Int = if (d.total > 0) (d.done * 100 / d.total).toInt().coerceIn(0, 100) else 0
+    private fun pct(d: Dl): Int = if (d.total > 0) (d.done.get() * 100 / d.total).toInt().coerceIn(0, 100) else 0
 
     private fun fmtSize(bytes: Long): String =
         if (bytes < 1024 * 1024) "${bytes / 1024} КБ"
         else String.format(Locale.getDefault(), "%.1f МБ", bytes / 1048576.0)
 
-    private fun downloadStateText(d: DlInfo): String = when (d.status) {
-        DownloadManager.STATUS_SUCCESSFUL -> "готово · " + fmtSize(d.total)
-        DownloadManager.STATUS_FAILED -> "ошибка"
-        DownloadManager.STATUS_PAUSED -> "пауза"
-        DownloadManager.STATUS_PENDING -> "ожидание"
-        else -> if (d.total > 0) "${pct(d)}%" else fmtSize(d.done)
+    private fun fmtSpeed(b: Long): String = when {
+        b <= 0 -> ""
+        b >= 1024 * 1024 -> String.format(Locale.getDefault(), "%.1f МБ/с", b / 1048576.0)
+        else -> "${b / 1024} КБ/с"
     }
 
-    private fun queryDownloads(): List<DlInfo> {
-        val ids = loadIds()
-        if (ids.isEmpty()) return emptyList()
-        val out = mutableListOf<DlInfo>()
-        try {
-            dm().query(DownloadManager.Query().setFilterById(*ids.toLongArray()))?.use { c ->
-                val iId = c.getColumnIndex(DownloadManager.COLUMN_ID)
-                val iTitle = c.getColumnIndex(DownloadManager.COLUMN_TITLE)
-                val iStatus = c.getColumnIndex(DownloadManager.COLUMN_STATUS)
-                val iTotal = c.getColumnIndex(DownloadManager.COLUMN_TOTAL_SIZE_BYTES)
-                val iDone = c.getColumnIndex(DownloadManager.COLUMN_BYTES_DOWNLOADED_SO_FAR)
-                val iMime = c.getColumnIndex(DownloadManager.COLUMN_MEDIA_TYPE)
-                while (c.moveToNext()) {
-                    out.add(
-                        DlInfo(
-                            c.getLong(iId), c.getString(iTitle) ?: "файл", c.getInt(iStatus),
-                            c.getLong(iTotal), c.getLong(iDone), c.getString(iMime)
-                        )
-                    )
-                }
-            }
-        } catch (_: Exception) {
+    private fun downloadStateText(d: Dl): String = when (d.state) {
+        DL_DONE -> "готово · " + fmtSize(d.total)
+        DL_FAILED -> "ошибка"
+        else -> {
+            val base = if (d.total > 0) "${pct(d)}%" else fmtSize(d.done.get())
+            val sp = fmtSpeed(d.speed)
+            if (sp.isEmpty()) base else "$base · $sp"
         }
-        return out.sortedByDescending { it.id }
+    }
+
+    private fun humanError(e: Exception): String = when (e) {
+        is UnknownHostException -> "не удалось найти сервер (нет интернета?)"
+        is SocketTimeoutException -> "сервер не отвечает (таймаут)"
+        is Cancelled -> "отменено"
+        else -> e.message ?: e.javaClass.simpleName
+    }
+
+    private fun saveDoneDownloads() {
+        val lines = downloads.filter { it.state == DL_DONE }.take(30).joinToString("\n") { d ->
+            listOf(d.name, d.uri?.toString() ?: "", d.total.toString(), d.mime ?: "", d.path ?: "")
+                .joinToString("\u0001")
+        }
+        prefs.edit().putString("dlDone", lines).apply()
+    }
+
+    private fun loadDoneDownloads() {
+        prefs.getString("dlDone", "")?.split("\n")?.filter { it.isNotBlank() }?.forEach { line ->
+            val p = line.split("\u0001")
+            if (p.size >= 5) {
+                val d = Dl(dlSeq++, "", p[0], null, null)
+                d.uri = if (p[1].isNotEmpty()) Uri.parse(p[1]) else null
+                d.total = p[2].toLongOrNull() ?: 0L
+                d.done.set(d.total)
+                d.mime = p[3].ifEmpty { null }
+                d.path = p[4].ifEmpty { null }
+                d.state = DL_DONE
+                d.notified = true
+                downloads.add(d)
+            }
+        }
     }
 
     private fun startDownload(url: String, ua: String?, cd: String?, mime: String?) {
@@ -966,26 +1027,211 @@ class MainActivity : Activity() {
     }
 
     private fun enqueueDownload(url: String, ua: String?, cd: String?, mime: String?) {
-        try {
-            val name = URLUtil.guessFileName(url, cd, mime)
-            val req = DownloadManager.Request(Uri.parse(url)).apply {
-                setTitle(name)
-                if (!mime.isNullOrBlank()) setMimeType(mime)
-                if (!ua.isNullOrBlank()) addRequestHeader("User-Agent", ua)
-                CookieManager.getInstance().getCookie(url)?.let { addRequestHeader("Cookie", it) }
-                webView.url?.let { addRequestHeader("Referer", it) }
-                setNotificationVisibility(DownloadManager.Request.VISIBILITY_VISIBLE_NOTIFY_COMPLETED)
-                setVisibleInDownloadsUi(true)
-                setDestinationInExternalPublicDir(Environment.DIRECTORY_DOWNLOADS, name)
+        if (!url.startsWith("http://") && !url.startsWith("https://")) {
+            toast("Этот тип ссылок для загрузки не поддерживается")
+            return
+        }
+        val name = URLUtil.guessFileName(url, cd, mime)
+        val dl = Dl(dlSeq++, url, name, ua, webView.url)
+        dl.mime = mime
+        downloads.add(0, dl)
+        toast("Загрузка начата: $name")
+        showChip(name, 0, true)
+        startPolling()
+        Thread { runDownload(dl) }.start()
+    }
+
+    private fun openConn(dl: Dl, startUrl: String, range: String?): HttpURLConnection {
+        var url = startUrl
+        for (i in 0..10) {
+            val c = URL(url).openConnection() as HttpURLConnection
+            c.instanceFollowRedirects = false
+            c.connectTimeout = 15000
+            c.readTimeout = 20000
+            if (!dl.ua.isNullOrBlank()) c.setRequestProperty("User-Agent", dl.ua)
+            CookieManager.getInstance().getCookie(url)?.let { c.setRequestProperty("Cookie", it) }
+            if (!dl.referer.isNullOrBlank()) c.setRequestProperty("Referer", dl.referer)
+            c.setRequestProperty("Accept", "*/*")
+            c.setRequestProperty("Accept-Encoding", "identity")
+            if (range != null) c.setRequestProperty("Range", range)
+            val code = c.responseCode
+            if (code in 300..399 && code != 304) {
+                val loc = c.getHeaderField("Location")
+                c.disconnect()
+                if (loc.isNullOrBlank()) throw IOException("Сервер вернул перенаправление без адреса")
+                url = URL(URL(url), loc).toString()
+                continue
             }
-            val id = dm().enqueue(req)
-            saveIds(loadIds() + id)
-            lastStatus[id] = DownloadManager.STATUS_PENDING
-            toast("Загрузка начата: $name")
-            showChip(name, 0, false)
-            startPolling()
-        } catch (e: Exception) {
-            toast("Не удалось начать загрузку")
+            if (code >= 400) {
+                c.disconnect()
+                throw IOException("Сервер ответил: HTTP $code")
+            }
+            dl.finalUrl = url
+            return c
+        }
+        throw IOException("Слишком много перенаправлений")
+    }
+
+    private fun createSink(dl: Dl) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val values = ContentValues().apply {
+                put(MediaStore.MediaColumns.DISPLAY_NAME, dl.name)
+                dl.mime?.let { put(MediaStore.MediaColumns.MIME_TYPE, it) }
+                put(MediaStore.MediaColumns.RELATIVE_PATH, Environment.DIRECTORY_DOWNLOADS)
+                put(MediaStore.MediaColumns.IS_PENDING, 1)
+            }
+            val uri = contentResolver.insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, values)
+                ?: throw IOException("Не удалось создать файл в папке Download")
+            val pfd = contentResolver.openFileDescriptor(uri, "rw")
+                ?: throw IOException("Не удалось открыть файл для записи")
+            val fos = FileOutputStream(pfd.fileDescriptor)
+            dl.uri = uri
+            dl.channel = fos.channel
+            dl.closer = {
+                try { fos.close() } catch (_: Exception) {}
+                try { pfd.close() } catch (_: Exception) {}
+            }
+        } else {
+            val dir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+            dir.mkdirs()
+            val dot = dl.name.lastIndexOf('.')
+            val base = if (dot > 0) dl.name.substring(0, dot) else dl.name
+            val ext = if (dot > 0) dl.name.substring(dot) else ""
+            var f = File(dir, dl.name)
+            var n = 1
+            while (f.exists()) { f = File(dir, "$base ($n)$ext"); n++ }
+            val raf = RandomAccessFile(f, "rw")
+            dl.path = f.absolutePath
+            dl.channel = raf.channel
+            dl.closer = { try { raf.close() } catch (_: Exception) {} }
+        }
+    }
+
+    private fun segDone(dl: Dl, s: Seg) = if (dl.ranged) s.pos > s.end else s.finished
+
+    private fun runSegment(dl: Dl, seg: Seg, ch: FileChannel) {
+        val ranged = dl.ranged
+        val conn = openConn(dl, dl.finalUrl, if (ranged) "bytes=${seg.pos}-${seg.end}" else null)
+        try {
+            if (ranged && conn.responseCode != 206) throw IOException("Сервер не поддерживает докачку")
+            val buf = ByteArray(128 * 1024)
+            val bb = ByteBuffer.wrap(buf)
+            conn.inputStream.use { input ->
+                while (true) {
+                    if (dl.cancelled) throw Cancelled()
+                    val want = if (ranged) minOf(buf.size.toLong(), seg.end - seg.pos + 1).toInt() else buf.size
+                    if (want <= 0) break
+                    val n = input.read(buf, 0, want)
+                    if (n < 0) {
+                        if (ranged) throw IOException("Соединение прервано")
+                        break
+                    }
+                    bb.clear()
+                    bb.limit(n)
+                    var p = seg.pos
+                    while (bb.hasRemaining()) p += ch.write(bb, p)
+                    seg.pos = p
+                    dl.done.addAndGet(n.toLong())
+                }
+            }
+            if (!ranged) seg.finished = true
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    private fun doDownload(dl: Dl) {
+        if (dl.channel == null) {
+            val c = openConn(dl, dl.url, "bytes=0-0")
+            var total = -1L
+            var ranged = false
+            if (c.responseCode == 206) {
+                total = c.getHeaderField("Content-Range")?.substringAfter('/')?.trim()?.toLongOrNull() ?: -1L
+                ranged = total > 0
+            } else {
+                total = c.contentLengthLong
+            }
+            val ct = c.contentType?.substringBefore(';')?.trim()
+            if (!ct.isNullOrBlank() && (dl.mime.isNullOrBlank() || dl.mime == "application/octet-stream")) dl.mime = ct
+            c.disconnect()
+            dl.total = total
+            dl.ranged = ranged
+            dl.segs = if (ranged) {
+                val n = if (total >= 8L * 1024 * 1024) 4 else 1
+                val size = (total + n - 1) / n
+                (0 until n).map { i -> Seg(i * size, minOf(total - 1, (i + 1) * size - 1)) }
+            } else {
+                listOf(Seg(0L, Long.MAX_VALUE))
+            }
+            createSink(dl)
+        }
+        val ch = dl.channel ?: throw IOException("Файл не открыт")
+        val errors = CopyOnWriteArrayList<Exception>()
+        val threads = dl.segs.filter { !segDone(dl, it) }.map { seg ->
+            Thread {
+                try { runSegment(dl, seg, ch) } catch (e: Exception) { errors.add(e) }
+            }.also { it.start() }
+        }
+        threads.forEach { it.join() }
+        if (dl.cancelled) throw Cancelled()
+        errors.firstOrNull()?.let { throw it }
+    }
+
+    private fun cleanupPartial(dl: Dl) {
+        try { dl.channel?.close() } catch (_: Exception) {}
+        dl.closer?.invoke()
+        dl.channel = null
+        try {
+            val path = dl.path
+            val uri = dl.uri
+            if (path != null && Build.VERSION.SDK_INT < Build.VERSION_CODES.Q) File(path).delete()
+            else if (uri != null) contentResolver.delete(uri, null, null)
+        } catch (_: Exception) {
+        }
+        dl.uri = null
+    }
+
+    private fun finishDownload(dl: Dl) {
+        try { dl.channel?.force(false) } catch (_: Exception) {}
+        try { dl.channel?.close() } catch (_: Exception) {}
+        dl.closer?.invoke()
+        dl.channel = null
+        if (dl.total <= 0) dl.total = dl.done.get()
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
+            val u = dl.uri
+            if (u != null) {
+                contentResolver.update(u, ContentValues().apply { put(MediaStore.MediaColumns.IS_PENDING, 0) }, null, null)
+            }
+        } else {
+            val path = dl.path
+            if (path != null) MediaScannerConnection.scanFile(this, arrayOf(path), null) { _, u -> if (u != null) dl.uri = u }
+        }
+        dl.state = DL_DONE
+        runOnUiThread { saveDoneDownloads() }
+    }
+
+    private fun runDownload(dl: Dl) {
+        var attempt = 0
+        while (true) {
+            try {
+                doDownload(dl)
+                finishDownload(dl)
+                return
+            } catch (e: Exception) {
+                if (dl.cancelled || e is Cancelled) { cleanupPartial(dl); return }
+                attempt++
+                if (attempt >= 4) {
+                    cleanupPartial(dl)
+                    dl.error = humanError(e)
+                    dl.state = DL_FAILED
+                    return
+                }
+                if (!dl.ranged) {
+                    dl.segs.forEach { it.pos = it.start; it.finished = false }
+                    dl.done.set(0)
+                }
+                try { Thread.sleep(1500L * attempt) } catch (_: InterruptedException) {}
+            }
         }
     }
 
@@ -1005,33 +1251,43 @@ class MainActivity : Activity() {
     }
 
     private fun pollDownloads() {
-        val list = queryDownloads()
-        for (d in list) {
-            val prev = lastStatus[d.id]
-            if (prev != null && prev != d.status) {
-                if (d.status == DownloadManager.STATUS_SUCCESSFUL) {
+        val now = SystemClock.elapsedRealtime()
+        for (d in downloads) {
+            if (d.state == DL_RUNNING) {
+                val dt = now - d.lastT
+                if (dt >= 1000) {
+                    val cur = d.done.get()
+                    val inst = (cur - d.lastDone) * 1000 / dt
+                    d.speed = if (d.speed == 0L) inst else (d.speed * 6 + inst * 4) / 10
+                    d.lastDone = cur
+                    d.lastT = now
+                }
+            } else if (!d.notified) {
+                d.notified = true
+                if (d.state == DL_DONE) {
                     toast("Файл сохранён в папку Download: ${d.name}")
                     showChip("Готово: ${d.name}", 100, false)
                     handler.postDelayed(hideChip, 6000)
-                } else if (d.status == DownloadManager.STATUS_FAILED) {
-                    toast("Ошибка загрузки: ${d.name}")
-                    showChip("Ошибка загрузки: ${d.name}", 0, false)
-                    handler.postDelayed(hideChip, 6000)
+                } else if (d.state == DL_FAILED) {
+                    toast("Ошибка загрузки: ${d.error ?: ""}")
+                    showChip("Ошибка: ${d.error ?: d.name}", 0, false)
+                    handler.postDelayed(hideChip, 8000)
                 }
             }
-            lastStatus[d.id] = d.status
         }
-        val active = list.filter { isActiveDl(it) }
+        val active = downloads.filter { it.state == DL_RUNNING }
         if (active.isEmpty()) {
             polling = false
             return
         }
         val d = active.first()
         val extra = if (active.size > 1) " (+${active.size - 1})" else ""
+        val sp = fmtSpeed(d.speed)
+        val spText = if (sp.isEmpty()) "" else " · $sp"
         if (d.total > 0) {
-            showChip("${d.name} · ${pct(d)}%$extra", pct(d), false)
+            showChip("${d.name} · ${pct(d)}%$spText$extra", pct(d), false)
         } else {
-            showChip("${d.name} · ${fmtSize(d.done)}$extra", 0, true)
+            showChip("${d.name} · ${fmtSize(d.done.get())}$spText$extra", 0, true)
         }
         handler.postDelayed(pollRunnable, 700)
     }
