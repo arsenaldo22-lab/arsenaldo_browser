@@ -132,7 +132,9 @@ class MainActivity : Activity() {
             "(function(){var v=document.querySelector('video');if(v){if(v.paused){v.play()}else{v.pause()}}})()"
     }
 
-    private class Tab(val web: WebView, var title: String = "Новая вкладка")
+    private class Tab(val web: WebView, var title: String = "Новая вкладка") {
+        var pending: String? = null
+    }
 
     private class MenuItem(
         val icon: Int,
@@ -349,10 +351,54 @@ class MainActivity : Activity() {
         loadDoneDownloads()
         buildUi()
         applyEngineUi()
-        showHome()
+        val inBrowser = restoreSession()
+        if (!inBrowser) showHome()
+    }
+
+    // ======================= Сохранение вкладок =======================
+
+    private fun saveSession() {
+        if (tabs.isEmpty()) return
+        val lines = tabs.map { t ->
+            val u = t.pending ?: t.web.url ?: ""
+            (if (isBlankUrl(u)) "" else u) + "\u0001" + t.title.replace('\n', ' ')
+        }
+        prefs.edit()
+            .putString("sessionTabs", lines.joinToString("\n"))
+            .putInt("sessionCur", cur)
+            .putBoolean("sessionBrowser", browserVisible())
+            .apply()
+    }
+
+    private fun restoreSession(): Boolean {
+        val raw = prefs.getString("sessionTabs", "") ?: ""
+        val parsed = raw.split("\n").filter { it.isNotEmpty() }.map {
+            val p = it.split("\u0001", limit = 2)
+            p[0] to (p.getOrNull(1)?.ifBlank { null } ?: "Новая вкладка")
+        }
+        if (parsed.none { it.first.isNotBlank() }) return false
+        val first = tabs[0]
+        browser.removeView(first.web)
+        tabs.clear()
+        parsed.take(MAX_TABS).forEachIndexed { i, (u, title) ->
+            val web = if (i == 0) first.web else newWebView()
+            val tab = Tab(web, title)
+            if (u.isNotBlank()) tab.pending = u
+            tabs.add(tab)
+        }
+        cur = prefs.getInt("sessionCur", 0).coerceIn(0, tabs.size - 1)
+        val wantBrowser = prefs.getBoolean("sessionBrowser", false)
+        attachCurrent()
+        return wantBrowser && browserVisible()
+    }
+
+    override fun onStop() {
+        saveSession()
+        super.onStop()
     }
 
     override fun onPause() {
+        saveSession()
         if (tabs.isNotEmpty()) webView.onPause()
         super.onPause()
     }
@@ -702,10 +748,15 @@ class MainActivity : Activity() {
         (w.parent as? ViewGroup)?.removeView(w)
         browser.addView(w, WEB_SLOT, LinearLayout.LayoutParams(-1, 0, 1f))
         w.onResume()
-        updateUrlField(w.url)
+        val tab = tabs[cur]
+        val pend = tab.pending
+        tab.pending = null
+        if (pend != null) w.loadUrl(pend)
+        val shown = pend ?: w.url
+        updateUrlField(shown)
         progress.visibility = View.INVISIBLE
-        currentHost = hostOf(w.url)
-        if (isBlankUrl(w.url)) {
+        currentHost = hostOf(shown)
+        if (pend == null && isBlankUrl(w.url)) {
             showHome()
         } else {
             home.visibility = View.GONE
@@ -1231,7 +1282,7 @@ class MainActivity : Activity() {
                 showPanel(
                     "arsenaldo browser",
                     listOf(MenuItem(R.drawable.ic_close, "Закрыть")),
-                    subtitle = "Версия 0.7.1. Стрелки на пульте двигают курсор, OK — клик."
+                    subtitle = "Версия 0.7.2. Стрелки на пульте двигают курсор, OK — клик."
                 )
             })
         ))

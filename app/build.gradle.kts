@@ -3,7 +3,7 @@ plugins {
     id("org.jetbrains.kotlin.android")
 }
 
-val appVersionName = "0.7.1"
+val appVersionName = "0.7.2"
 
 android {
     namespace = "com.arsenaldo.browser"
@@ -13,7 +13,7 @@ android {
         applicationId = "com.arsenaldo.browser"
         minSdk = 28
         targetSdk = 35
-        versionCode = 11
+        versionCode = 12
         versionName = appVersionName
     }
     // Ключ подписи берётся из переменных окружения (GitHub Secrets).
