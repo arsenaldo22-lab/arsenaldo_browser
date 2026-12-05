@@ -55,6 +55,8 @@ import android.widget.ProgressBar
 import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
+import androidx.webkit.WebViewCompat
+import androidx.webkit.WebViewFeature
 import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.FileOutputStream
@@ -68,7 +70,9 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArraySet
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 
 class MainActivity : Activity() {
@@ -78,6 +82,50 @@ class MainActivity : Activity() {
             "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         private const val WEB_SLOT = 2          // позиция WebView внутри browser (0 = панель, 1 = прогресс)
         private const val MAX_TABS = 8
+        private const val AD_SCRIPT = """
+(function(){
+  if (window.__arsenaldoAd) return;
+  window.__arsenaldoAd = true;
+  var STRICT = /\b(adfox|adriver|preroll|pre-roll|midroll|postroll|vpaid|ima-ad|video-ad|videoad|ad-container|ad-player|ad-overlay|ad-slot|advert|advertisement)\b/i;
+  function cls(n){ return (n.id || '') + ' ' + (typeof n.className === 'string' ? n.className : ''); }
+  function inAd(el){
+    var n = el, d = 0;
+    while (n && n.nodeType === 1 && d < 8) {
+      if (STRICT.test(cls(n))) return true;
+      n = n.parentElement; d++;
+    }
+    return false;
+  }
+  function tick(){
+    try {
+      var vids = document.getElementsByTagName('video');
+      for (var i = 0; i < vids.length; i++) {
+        var v = vids[i];
+        if (inAd(v)) {
+          v.muted = true;
+          try { v.playbackRate = 16; } catch (e) {}
+          if (isFinite(v.duration) && v.duration > 0 && v.duration < 150 && v.currentTime < v.duration - 0.3) {
+            try { v.currentTime = v.duration; } catch (e) {}
+          }
+        }
+      }
+      var s = document.querySelectorAll('[class*="skip" i],[id*="skip" i]');
+      for (var j = 0; j < s.length; j++) {
+        var b = s[j];
+        var t = (b.textContent || '').toLowerCase();
+        if ((inAd(b) || /пропустить рекламу|skip ad/.test(t)) && b.offsetParent !== null) {
+          try { b.click(); } catch (e) {}
+        }
+      }
+      var hide = document.querySelectorAll('[id^="google_ads"],[id^="yandex_ad"],[id^="adfox"],[class*="adfox" i],ins.adsbygoogle,iframe[src*="doubleclick"],iframe[src*="googlesyndication"],iframe[src*="adfox"]');
+      for (var k = 0; k < hide.length; k++) {
+        hide[k].style.setProperty('display', 'none', 'important');
+      }
+    } catch (e) {}
+  }
+  setInterval(tick, 500);
+})();
+"""
         private const val DL_RUNNING = 0
         private const val DL_DONE = 1
         private const val DL_FAILED = 2
@@ -169,14 +217,110 @@ class MainActivity : Activity() {
     @Volatile private var currentHost = ""
     private var desktopMode = true
 
-    private val blockedHosts = setOf(
-        "doubleclick.net", "googlesyndication.com", "googleadservices.com", "googletagservices.com",
-        "adservice.google.com", "2mdn.net", "adnxs.com", "taboola.com", "outbrain.com",
-        "amazon-adsystem.com", "criteo.com", "criteo.net", "adsrvr.org", "adform.net",
-        "rubiconproject.com", "pubmatic.com", "openx.net", "casalemedia.com", "bidswitch.net",
-        "smartadserver.com", "teads.tv", "moatads.com", "scorecardresearch.com", "advertising.com",
-        "an.yandex.ru", "yandexadexchange.net", "adfox.ru", "adriver.ru", "ad.mail.ru", "begun.ru"
+    private val blockedHosts: Set<String> = hashSetOf(
+        "doubleclick.net",
+        "googlesyndication.com",
+        "googleadservices.com",
+        "googletagservices.com",
+        "adservice.google.com",
+        "2mdn.net",
+        "imasdk.googleapis.com",
+        "adnxs.com",
+        "taboola.com",
+        "outbrain.com",
+        "amazon-adsystem.com",
+        "criteo.com",
+        "criteo.net",
+        "adsrvr.org",
+        "adform.net",
+        "rubiconproject.com",
+        "pubmatic.com",
+        "openx.net",
+        "casalemedia.com",
+        "bidswitch.net",
+        "smartadserver.com",
+        "teads.tv",
+        "moatads.com",
+        "scorecardresearch.com",
+        "advertising.com",
+        "ads.yahoo.com",
+        "yieldmo.com",
+        "sharethrough.com",
+        "indexww.com",
+        "33across.com",
+        "media.net",
+        "mgid.com",
+        "revcontent.com",
+        "zemanta.com",
+        "adsafeprotected.com",
+        "doubleverify.com",
+        "serving-sys.com",
+        "innovid.com",
+        "springserve.com",
+        "spotxchange.com",
+        "spotx.tv",
+        "smaato.net",
+        "lijit.com",
+        "contextweb.com",
+        "districtm.io",
+        "sovrn.com",
+        "gumgum.com",
+        "onetag-sys.com",
+        "connatix.com",
+        "primis.tech",
+        "adskeeper.com",
+        "exoclick.com",
+        "juicyads.com",
+        "popads.net",
+        "propellerads.com",
+        "popcash.net",
+        "adcash.com",
+        "hilltopads.net",
+        "clickadu.com",
+        "tubemogul.com",
+        "marketgid.com",
+        "an.yandex.ru",
+        "yandexadexchange.net",
+        "awaps.yandex.net",
+        "awaps.yandex.ru",
+        "adfox.ru",
+        "adfox.yandex.ru",
+        "yabs.yandex.ru",
+        "bs.yandex.ru",
+        "adriver.ru",
+        "ad.mail.ru",
+        "rs.mail.ru",
+        "target.my.com",
+        "begun.ru",
+        "betweendigital.com",
+        "buzzoola.com",
+        "videonow.ru",
+        "videonow.io",
+        "nativeroll.tv",
+        "otm-r.com",
+        "adlook.me",
+        "adhigh.net",
+        "hybrid.ai",
+        "adx.com.ru",
+        "relap.io"
     )
+    private val adLabels = hashSetOf(
+        "ads", "ad", "adv", "adserver", "adserv", "adx", "advert", "adfox", "adtech",
+        "banner", "banners", "rtb", "bidder", "dsp", "ssp", "preroll", "vast"
+    )
+    private val strongPatterns = listOf(
+        "preroll", "pre-roll", "midroll", "mid-roll", "postroll", "vmap", "vast.xml", "vast.php",
+        "/vast/", "/vast?", "adfox", "adriver", "/adserver", "/pagead/", "googlesyndication",
+        "doubleclick", "/gampad/", "prebid", "imasdk"
+    )
+    private val thirdPartyPatterns = listOf(
+        "/ads/", "/ads?", "/ads.", "/adv/", "/adv.", "/advert", "/banners/", "adframe", "adsbygoogle"
+    )
+    private val userBlocked = CopyOnWriteArraySet<String>()
+    private val userAllowed = CopyOnWriteArraySet<String>()
+    @Volatile private var strictMode = true
+    private val reqLog = ConcurrentHashMap<String, AtomicInteger>()
+    private val blockedLog = ConcurrentHashMap.newKeySet<String>()
     private val prefs by lazy { getSharedPreferences("arsenaldo", MODE_PRIVATE) }
 
     private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
@@ -188,6 +332,9 @@ class MainActivity : Activity() {
         allowSites.addAll(prefs.getStringSet("adAllow", emptySet()) ?: emptySet())
         history.addAll(prefs.getString("history", "")?.split("\n")?.filter { it.isNotBlank() } ?: emptyList())
         adBlockOn = prefs.getBoolean("adblock", true)
+        strictMode = prefs.getBoolean("strict", true)
+        userBlocked.addAll(prefs.getStringSet("userBlock", emptySet()) ?: emptySet())
+        userAllowed.addAll(prefs.getStringSet("userAllow", emptySet()) ?: emptySet())
         desktopMode = prefs.getBoolean("desktop", true)
         loadDoneDownloads()
         buildUi()
@@ -491,6 +638,12 @@ class MainActivity : Activity() {
         setBackgroundColor(Color.WHITE)
         isFocusable = true
         isFocusableInTouchMode = true
+        if (WebViewFeature.isFeatureSupported(WebViewFeature.DOCUMENT_START_SCRIPT)) {
+            try {
+                WebViewCompat.addDocumentStartJavaScript(this, AD_SCRIPT, setOf("*"))
+            } catch (_: Exception) {
+            }
+        }
         setDownloadListener { url, userAgent, contentDisposition, mimeType, _ ->
             startDownload(url, userAgent, contentDisposition, mimeType)
         }
@@ -779,6 +932,7 @@ class MainActivity : Activity() {
             MenuItem(R.drawable.ic_bookmark, "Избранное", action = { showBookmarks() }),
             MenuItem(R.drawable.ic_history, "История", action = { showHistory() }),
             MenuItem(R.drawable.ic_shield, "Блокировать рекламу на сайте", toggle = { toggleSiteAds() }, on = blocked),
+            MenuItem(R.drawable.ic_info, "Запросы страницы", action = { showRequests() }),
             MenuItem(R.drawable.ic_download, "Загрузки", action = { showDownloads() }),
             MenuItem(R.drawable.ic_settings, "Настройки", action = { showSettings() })
         ))
@@ -902,6 +1056,83 @@ class MainActivity : Activity() {
         }
     }
 
+    // ======================= Фильтр рекламы =======================
+
+    private fun hostIn(host: String, set: Set<String>): Boolean {
+        var h = host
+        while (true) {
+            if (set.contains(h)) return true
+            val i = h.indexOf('.')
+            if (i < 0) return false
+            h = h.substring(i + 1)
+        }
+    }
+
+    private fun baseDomain(h: String): String {
+        val p = h.split('.')
+        return if (p.size <= 2) h else p.takeLast(2).joinToString(".")
+    }
+
+    private fun isAdRequest(host: String, url: String, pageHost: String): Boolean {
+        if (hostIn(host, userAllowed)) return false
+        if (hostIn(host, userBlocked) || hostIn(host, blockedHosts)) return true
+        if (!strictMode) return false
+        if (host.contains('.') && adLabels.contains(host.substringBefore('.'))) return true
+        val u = url.lowercase(Locale.ROOT)
+        if (strongPatterns.any { u.contains(it) }) return true
+        if (baseDomain(host) != baseDomain(pageHost) && thirdPartyPatterns.any { u.contains(it) }) return true
+        return false
+    }
+
+    private fun saveAdRules() {
+        prefs.edit()
+            .putStringSet("userBlock", userBlocked.toSet())
+            .putStringSet("userAllow", userAllowed.toSet())
+            .apply()
+    }
+
+    private fun showRequests() {
+        val snapshot = reqLog.entries.map { it.key to it.value.get() }
+        if (snapshot.isEmpty()) { toast("Запросов пока нет"); return }
+        val sorted = snapshot
+            .sortedWith(
+                compareByDescending<Pair<String, Int>> { blockedLog.contains(it.first) }
+                    .thenByDescending { it.second }
+            )
+            .take(40)
+        showPanel("Запросы страницы", sorted.map { (host, n) ->
+            val b = blockedLog.contains(host)
+            MenuItem(
+                if (b) R.drawable.ic_shield else R.drawable.ic_info, host,
+                detail = if (b) "заблокирован · $n" else "$n",
+                action = { hostActions(host, b) }
+            )
+        }, subtitle = "Выберите домен, чтобы заблокировать или разрешить его")
+    }
+
+    private fun hostActions(host: String, blocked: Boolean) {
+        val items = mutableListOf<MenuItem>()
+        if (blocked) {
+            items.add(MenuItem(R.drawable.ic_plus, "Разрешить домен", action = {
+                userBlocked.remove(host)
+                userAllowed.add(host)
+                saveAdRules()
+                toast("Разрешено: $host")
+                webView.reload()
+            }))
+        } else {
+            items.add(MenuItem(R.drawable.ic_shield, "Заблокировать домен", action = {
+                userAllowed.remove(host)
+                userBlocked.add(host)
+                saveAdRules()
+                toast("Заблокировано: $host")
+                webView.reload()
+            }))
+        }
+        items.add(MenuItem(R.drawable.ic_back, "Назад", action = { showRequests() }))
+        showPanel(host, items, subtitle = if (blocked) "Сейчас блокируется" else "Сейчас разрешён")
+    }
+
     private fun showSettings() {
         showPanel("Настройки", listOf(
             MenuItem(R.drawable.ic_shield, "Блокировка рекламы", toggle = {
@@ -909,6 +1140,18 @@ class MainActivity : Activity() {
                 prefs.edit().putBoolean("adblock", adBlockOn).apply()
                 adBlockOn
             }, on = adBlockOn),
+            MenuItem(R.drawable.ic_shield, "Строгий режим рекламы", toggle = {
+                strictMode = !strictMode
+                prefs.edit().putBoolean("strict", strictMode).apply()
+                strictMode
+            }, on = strictMode),
+            MenuItem(R.drawable.ic_info, "Запросы страницы", action = { showRequests() }),
+            MenuItem(R.drawable.ic_trash, "Сбросить свои правила рекламы", action = {
+                userBlocked.clear()
+                userAllowed.clear()
+                saveAdRules()
+                toast("Свои правила сброшены")
+            }),
             MenuItem(R.drawable.ic_desktop, "Режим ПК-сайта", toggle = {
                 desktopMode = !desktopMode
                 prefs.edit().putBoolean("desktop", desktopMode).apply()
@@ -936,7 +1179,7 @@ class MainActivity : Activity() {
                 showPanel(
                     "arsenaldo browser",
                     listOf(MenuItem(R.drawable.ic_close, "Закрыть")),
-                    subtitle = "Версия 0.6.0. Стрелки на пульте двигают курсор, OK — клик."
+                    subtitle = "Версия 0.7.0. Стрелки на пульте двигают курсор, OK — клик."
                 )
             })
         ))
@@ -1544,6 +1787,12 @@ class MainActivity : Activity() {
     private inner class BrowserClient : WebViewClient() {
         override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
             val url = request?.url?.toString() ?: return false
+            val navHost = request?.url?.host?.lowercase(Locale.ROOT)
+            if (adBlockOn && navHost != null && request?.isForMainFrame == true && request?.hasGesture() != true &&
+                !hostIn(navHost, userAllowed) && (hostIn(navHost, blockedHosts) || hostIn(navHost, userBlocked))
+            ) {
+                return true
+            }
             if (url.startsWith("intent:")) {
                 try { startActivity(Intent.parseUri(url, Intent.URI_INTENT_SCHEME)) } catch (_: Exception) {}
                 return true
@@ -1552,11 +1801,17 @@ class MainActivity : Activity() {
         }
 
         override fun shouldInterceptRequest(view: WebView?, request: WebResourceRequest?): WebResourceResponse? {
-            if (!adBlockOn) return super.shouldInterceptRequest(view, request)
-            val host = request?.url?.host?.lowercase(Locale.ROOT) ?: return null
+            val req = request ?: return null
+            val host = req.url.host?.lowercase(Locale.ROOT) ?: return null
             val page = currentHost
-            if (page.isNotEmpty() && allowSites.contains(page)) return super.shouldInterceptRequest(view, request)
-            if (blockedHosts.any { host == it || host.endsWith(".$it") }) {
+            val pageAllowed = page.isNotEmpty() && allowSites.contains(page)
+            val blocked = adBlockOn && !req.isForMainFrame && !pageAllowed &&
+                isAdRequest(host, req.url.toString(), page)
+            if (reqLog.size < 400 || reqLog.containsKey(host)) {
+                reqLog.getOrPut(host) { AtomicInteger() }.incrementAndGet()
+                if (blocked) blockedLog.add(host)
+            }
+            if (blocked) {
                 return WebResourceResponse(
                     "text/plain", "utf-8", 204, "Blocked", emptyMap(), ByteArrayInputStream(ByteArray(0))
                 )
@@ -1568,6 +1823,8 @@ class MainActivity : Activity() {
             super.onPageStarted(view, url, favicon)
             if (view !== webView) return
             currentHost = hostOf(url)
+            reqLog.clear()
+            blockedLog.clear()
             updateUrlField(url)
             progress.progress = 0
             progress.visibility = View.VISIBLE
