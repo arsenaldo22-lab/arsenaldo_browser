@@ -44,6 +44,7 @@ import android.webkit.URLUtil
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
+import android.webkit.WebSettings
 import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -78,8 +79,6 @@ import java.util.concurrent.atomic.AtomicLong
 class MainActivity : Activity() {
 
     companion object {
-        private const val DESKTOP_UA =
-            "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
         private const val WEB_SLOT = 2          // позиция WebView внутри browser (0 = панель, 1 = прогресс)
         private const val MAX_TABS = 8
         private const val AD_SCRIPT = """
@@ -216,6 +215,16 @@ class MainActivity : Activity() {
     @Volatile private var adBlockOn = true
     @Volatile private var currentHost = ""
     private var desktopMode = true
+    private var engine = "google"
+
+    // UA ПК-версии строится из реальной версии WebView, чтобы заголовки не расходились (иначе Google просит капчу)
+    private val desktopUa: String by lazy {
+        val def = try { WebSettings.getDefaultUserAgent(this) } catch (_: Exception) { "" }
+        val major = Regex("Chrome/(\\d+)").find(def)?.groupValues?.get(1) ?: "124"
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$major.0.0.0 Safari/537.36"
+    }
+
+    private val safeHosts = hashSetOf("google.com", "google.ru", "gstatic.com", "recaptcha.net", "googleusercontent.com")
 
     private val blockedHosts: Set<String> = hashSetOf(
         "doubleclick.net",
@@ -336,8 +345,10 @@ class MainActivity : Activity() {
         userBlocked.addAll(prefs.getStringSet("userBlock", emptySet()) ?: emptySet())
         userAllowed.addAll(prefs.getStringSet("userAllow", emptySet()) ?: emptySet())
         desktopMode = prefs.getBoolean("desktop", true)
+        engine = prefs.getString("engine", "google") ?: "google"
         loadDoneDownloads()
         buildUi()
+        applyEngineUi()
         showHome()
     }
 
@@ -632,7 +643,7 @@ class MainActivity : Activity() {
         settings.setSupportMultipleWindows(false)
         settings.useWideViewPort = true
         settings.loadWithOverviewMode = true
-        settings.userAgentString = if (desktopMode) DESKTOP_UA else null
+        settings.userAgentString = if (desktopMode) desktopUa else null
         webViewClient = BrowserClient()
         webChromeClient = BrowserChrome()
         setBackgroundColor(Color.WHITE)
@@ -672,7 +683,7 @@ class MainActivity : Activity() {
         val target = when {
             value.startsWith("http://") || value.startsWith("https://") -> value
             value.contains(".") && !value.contains(" ") -> "https://$value"
-            else -> "https://www.google.com/search?q=" + Uri.encode(value)
+            else -> searchUrl(value)
         }
         home.visibility = View.GONE
         browser.visibility = View.VISIBLE
@@ -1056,6 +1067,45 @@ class MainActivity : Activity() {
         }
     }
 
+    // ======================= Поисковая система =======================
+
+    private fun engineName(): String = when (engine) {
+        "yandex" -> "Яндекс"
+        "ddg" -> "DuckDuckGo"
+        "bing" -> "Bing"
+        else -> "Google"
+    }
+
+    private fun searchUrl(q: String): String {
+        val e = Uri.encode(q)
+        return when (engine) {
+            "yandex" -> "https://yandex.ru/search/?text=$e"
+            "ddg" -> "https://duckduckgo.com/?q=$e"
+            "bing" -> "https://www.bing.com/search?q=$e"
+            else -> "https://www.google.com/search?q=$e"
+        }
+    }
+
+    private fun applyEngineUi() {
+        addressBar.hint = "Поиск в " + engineName() + " или адрес сайта"
+    }
+
+    private fun showEngines() {
+        val list = listOf("google" to "Google", "yandex" to "Яндекс", "ddg" to "DuckDuckGo", "bing" to "Bing")
+        showPanel("Поисковая система", list.map { (id, name) ->
+            MenuItem(
+                R.drawable.ic_search, name,
+                detail = if (id == engine) "выбрано" else null,
+                action = {
+                    engine = id
+                    prefs.edit().putString("engine", id).apply()
+                    applyEngineUi()
+                    toast("Поиск: $name")
+                }
+            )
+        }, subtitle = "Если Google просит капчу, выберите другую систему")
+    }
+
     // ======================= Фильтр рекламы =======================
 
     private fun hostIn(host: String, set: Set<String>): Boolean {
@@ -1076,6 +1126,7 @@ class MainActivity : Activity() {
     private fun isAdRequest(host: String, url: String, pageHost: String): Boolean {
         if (hostIn(host, userAllowed)) return false
         if (hostIn(host, userBlocked) || hostIn(host, blockedHosts)) return true
+        if (hostIn(host, safeHosts) || hostIn(pageHost, safeHosts)) return false
         if (!strictMode) return false
         if (host.contains('.') && adLabels.contains(host.substringBefore('.'))) return true
         val u = url.lowercase(Locale.ROOT)
@@ -1135,6 +1186,7 @@ class MainActivity : Activity() {
 
     private fun showSettings() {
         showPanel("Настройки", listOf(
+            MenuItem(R.drawable.ic_search, "Поисковая система", detail = engineName(), action = { showEngines() }),
             MenuItem(R.drawable.ic_shield, "Блокировка рекламы", toggle = {
                 adBlockOn = !adBlockOn
                 prefs.edit().putBoolean("adblock", adBlockOn).apply()
@@ -1155,7 +1207,7 @@ class MainActivity : Activity() {
             MenuItem(R.drawable.ic_desktop, "Режим ПК-сайта", toggle = {
                 desktopMode = !desktopMode
                 prefs.edit().putBoolean("desktop", desktopMode).apply()
-                tabs.forEach { it.web.settings.userAgentString = if (desktopMode) DESKTOP_UA else null }
+                tabs.forEach { it.web.settings.userAgentString = if (desktopMode) desktopUa else null }
                 if (!isBlankUrl(webView.url)) webView.reload()
                 desktopMode
             }, on = desktopMode),
@@ -1179,7 +1231,7 @@ class MainActivity : Activity() {
                 showPanel(
                     "arsenaldo browser",
                     listOf(MenuItem(R.drawable.ic_close, "Закрыть")),
-                    subtitle = "Версия 0.7.0. Стрелки на пульте двигают курсор, OK — клик."
+                    subtitle = "Версия 0.7.1. Стрелки на пульте двигают курсор, OK — клик."
                 )
             })
         ))
@@ -1542,7 +1594,7 @@ class MainActivity : Activity() {
             val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Locale.getDefault())
-                putExtra(RecognizerIntent.EXTRA_PROMPT, "Поиск Google")
+                putExtra(RecognizerIntent.EXTRA_PROMPT, "Поиск: " + engineName())
             }
             startActivityForResult(intent, 44)
         } catch (_: Exception) {
