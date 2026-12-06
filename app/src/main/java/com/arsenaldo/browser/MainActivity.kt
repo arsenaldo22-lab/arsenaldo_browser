@@ -1282,7 +1282,7 @@ class MainActivity : Activity() {
                 showPanel(
                     "arsenaldo browser",
                     listOf(MenuItem(R.drawable.ic_close, "Закрыть")),
-                    subtitle = "Версия 0.7.2. Стрелки на пульте двигают курсор, OK — клик."
+                    subtitle = "Версия 0.7.3. Стрелки на пульте двигают курсор, OK — клик."
                 )
             })
         ))
